@@ -54,7 +54,7 @@ BoxCollider:
   m_ProvidesContacts: 0
   m_Enabled: 1
   serializedVersion: 3
-  m_Size: {x: 6, y: 3, z: 6}
+  m_Size: {x: 16, y: 3, z: 16}
   m_Center: {x: 0, y: 0, z: 0}
 --- !u!198 &4786310241016605950
 ParticleSystem:
@@ -4874,4 +4874,4 @@ MonoBehaviour:
   windSpeed: 7
   duration: 3
   pushAlongTransformForward: 1
-  customWindDirection: {x: 0, y: 0, z: 1}
+  windDirection: {x: 0, y: 0, z: 1}

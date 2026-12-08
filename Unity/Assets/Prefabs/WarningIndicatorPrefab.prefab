@@ -359,5 +359,5 @@ MonoBehaviour:
   barHeight: 0.04
   barYOffset: 0.05
   arenaHalfSize: 8
-  wallMargin: 0.25
+  wallMargin: 0
   minLength: 0.5
