@@ -6,48 +6,144 @@ using System.IO.Ports;
 using System.Text;
 using System.Threading;
 using UnityEngine;
+using UnityEngine.InputSystem;
 
 public class LegacyArduinoBridge : MonoBehaviour
 {
+    public enum MatchPhase
+    {
+        Waiting,    // 待機：循環播放音樂 1
+        Countdown,  // 倒數 3-2-1：停音樂 1，最一開始播一次倒數音效
+        Playing,    // 進行中：播 GO! 並循環播放緊張音樂 2
+        GameOver    // 結束：停音樂 2，播勝利／落敗音效後回音樂 1 循環
+    }
+
     [Header("序列埠設定（115200 bps）")]
     public string portName = "COM3";
     public int baudRate = 115200;
     public float sendRateHz = 15f;
 
+    [Header("流程與按鈕設定")]
+    public float startCountdownSeconds = 3f;
+    public float goBannerSeconds = 0.7f;
+    public float restartLockSeconds = 1.5f;
+    public bool enableKeyboardStart = true;
+
+    [Header("UI 提示文字顏色（直接在 Inspector 點色盤修改）")]
+    public Color startPromptColor = Color.white;
+    public Color countdown3Color = Color.red;
+    public Color countdown2Color = new Color(1f, 0.55f, 0f, 1f);
+    public Color countdown1Color = Color.green;
+    public Color goColor = Color.green;
+    public Color windWarningColor = Color.cyan;
+    public Color winColor = Color.green;
+    public Color loseColor = Color.red;
+
     [Header("蓄力與玩法參數")]
-    public float prepDelaySeconds = 0.8f;    // 風場蓄力時間
-    public float boulderDropHeight = 8f;     // 滾石空中生成高度（離地距離）
-    public float boulderDropGravity = 20f;   // 滾石空中落下的重力加速度
-    public float boulderGroundY = 1.275f;    // 滾石貼地時的中心高度
+    public float prepDelaySeconds = 0.8f;
+    public float boulderDropHeight = 8f;
+    public float boulderDropGravity = 20f;
+    public float boulderGroundY = 1.275f;
     public float joyDeadzone = 0.12f;
     public bool invertJoyY = false;
     public bool updateWarningDirectionDuringPrep = true;
     public float boulderSpeed = 8f;
     public float windSpeed = 7f;
-    public float boulderManaCost = 15f;      // 投放滾石消耗魔力
-    public float windManaCost = 70f;         // 施放風場消耗魔力
+    public float boulderManaCost = 15f;
+    public float windManaCost = 70f;
 
     [Header("場景元件參考")]
     public GridCoordinateMapper gridMapper;
     public PlayerStatusAndCollision player;
     public VRStatusUIController hudUI;
+    public GameAudioManager audioManager;
     public GameObject boulderPrefab;
     public GameObject windZonePrefab;
     public GameObject warningIndicatorPrefab;
 
-    [Header("魔力與遊戲狀態 (0:待機 1:進行中 2:結束)")]
+    [Header("魔力與遊戲狀態 (0:待機/倒數 1:進行中 2:結束)")]
     public float currentMana = 100f;
     public float maxMana = 100f;
-    public float manaRegenPerSec = 20f;      // 每秒回復魔力
-    public int gameState = 1;
+    public float manaRegenPerSec = 20f;
+    public int gameState = 0;
 
     private const string HexChars = "0123456789ABCDEF";
     private const float HeartbeatInterval = 0.5f;
+
+    private static readonly string[] Pattern3 =
+    {
+        "..XXXX..",
+        ".X....X.",
+        "......X.",
+        "...XXX..",
+        "......X.",
+        "......X.",
+        ".X....X.",
+        "..XXXX.."
+    };
+
+    private static readonly string[] Pattern2 =
+    {
+        "..XXXX..",
+        ".X....X.",
+        "......X.",
+        ".....X..",
+        "....X...",
+        "...X....",
+        "..X.....",
+        ".XXXXXX."
+    };
+
+    private static readonly string[] Pattern1 =
+    {
+        "...XX...",
+        "..XXX...",
+        "...XX...",
+        "...XX...",
+        "...XX...",
+        "...XX...",
+        "...XX...",
+        ".XXXXXX."
+    };
+
+    private static readonly string[] PatternSmile =
+    {
+        ".XXXXXX.",
+        "X......X",
+        "X.X..X.X",
+        "X......X",
+        "X.X..X.X",
+        "X..XX..X",
+        "X......X",
+        ".XXXXXX."
+    };
+
+    private static readonly string[] PatternSad =
+    {
+        ".XXXXXX.",
+        "X......X",
+        "X.X..X.X",
+        "X......X",
+        "X..XX..X",
+        "X.X..X.X",
+        "X......X",
+        ".XXXXXX."
+    };
 
     private SerialPort _serialPort;
     private Thread _readThread;
     private volatile bool _isRunning;
     private readonly ConcurrentQueue<string> _lineQueue = new ConcurrentQueue<string>();
+
+    private InputAction _startMatchAction;
+
+    private MatchPhase _phase = MatchPhase.Waiting;
+    private bool _player2Won;
+    private float _countdownTimer;
+    private int _lastCountdownDigit = -1;
+    private float _goBannerTimer;
+    private float _restartLockTimer;
+    private Vector3 _initialPlayerPos = new Vector3(0f, 0f, -4f);
 
     private float _latestJoyX;
     private float _latestJoyY;
@@ -69,10 +165,38 @@ public class LegacyArduinoBridge : MonoBehaviour
     private float _sendTimer;
     private float _heartbeatTimer;
 
+    private void Awake()
+    {
+        _startMatchAction = new InputAction("StartMatchButton", InputActionType.Button);
+        _startMatchAction.AddBinding("<XRController>{RightHand}/{PrimaryButton}");
+        if (enableKeyboardStart)
+        {
+            _startMatchAction.AddBinding("<Keyboard>/space");
+            _startMatchAction.AddBinding("<Keyboard>/enter");
+        }
+    }
+
+    private void OnEnable()
+    {
+        _startMatchAction?.Enable();
+    }
+
+    private void OnDisable()
+    {
+        _startMatchAction?.Disable();
+    }
+
     private void Start()
     {
+        if (audioManager == null)
+        {
+            audioManager = GetComponent<GameAudioManager>();
+            if (audioManager == null) audioManager = GameAudioManager.Instance;
+        }
+
         if (player != null)
         {
+            _initialPlayerPos = player.transform.position;
             player.OnPlayerEliminated += HandlePlayerEliminated;
             _playerCamera = player.GetComponentInChildren<Camera>();
         }
@@ -90,12 +214,14 @@ public class LegacyArduinoBridge : MonoBehaviour
             _isRunning = true;
             _readThread = new Thread(ReadLoop) { IsBackground = true };
             _readThread.Start();
-            Debug.Log($"[Serial] 已連線至 {portName} ({baudRate} bps)");
+            Debug.Log($"[Serial] Connected to {portName} ({baudRate} bps)");
         }
         catch (Exception e)
         {
-            Debug.LogWarning($"[Serial] 開啟失敗: {e.Message}");
+            Debug.LogWarning($"[Serial] Open failed: {e.Message}");
         }
+
+        EnterWaitingState();
     }
 
     private void ReadLoop()
@@ -115,6 +241,151 @@ public class LegacyArduinoBridge : MonoBehaviour
         }
     }
 
+    private void EnterWaitingState()
+    {
+        ClearPrepState();
+        ClearAllFieldObjects();
+
+        _phase = MatchPhase.Waiting;
+        gameState = 0;
+        currentMana = maxMana;
+        _goBannerTimer = 0f;
+
+        if (player != null)
+        {
+            player.IsGameplayRunning = false;
+            player.ResetPlayer(_initialPlayerPos);
+        }
+
+        if (hudUI != null)
+        {
+            hudUI.ResetTimer();
+            hudUI.SetLayoutMode(VRStatusUIController.HudLayoutMode.PreGameCenter);
+            hudUI.SetAlertMessage("DODGE THE ROCKS & SURVIVE\nPRESS A TO START", startPromptColor);
+        }
+
+        audioManager?.PlayLobbyBgm();
+        ForceImmediateSerialSync();
+    }
+
+    private void StartCountdown()
+    {
+        ClearPrepState();
+        ClearAllFieldObjects();
+
+        _phase = MatchPhase.Countdown;
+        gameState = 0;
+        currentMana = maxMana;
+        _countdownTimer = startCountdownSeconds;
+        _lastCountdownDigit = -1;
+
+        audioManager?.StopBgm();           // 停止音樂 1
+        audioManager?.PlayCountdownTick(); // 倒數最一開始只播放一次
+
+        if (player != null)
+        {
+            player.IsGameplayRunning = false;
+            player.ResetPlayer(_initialPlayerPos);
+        }
+
+        if (hudUI != null)
+        {
+            hudUI.ResetTimer();
+            hudUI.SetLayoutMode(VRStatusUIController.HudLayoutMode.CountdownCenter);
+        }
+
+        UpdateCountdownVisual();
+        ForceImmediateSerialSync();
+    }
+
+    private void BeginMatch()
+    {
+        _phase = MatchPhase.Playing;
+        gameState = 1;
+        currentMana = maxMana;
+        _goBannerTimer = goBannerSeconds;
+
+        if (player != null)
+        {
+            player.IsGameplayRunning = true;
+        }
+
+        if (hudUI != null)
+        {
+            hudUI.SetLayoutMode(VRStatusUIController.HudLayoutMode.CountdownCenter);
+            hudUI.isTimerRunning = true;
+            hudUI.SetAlertMessage("GO!", goColor);
+        }
+
+        audioManager?.PlayCountdownGo();
+        audioManager?.PlayBattleBgm();
+        ForceImmediateSerialSync();
+    }
+
+    private void UpdateCountdownVisual()
+    {
+        int digit = Mathf.Clamp(Mathf.CeilToInt(_countdownTimer), 1, 3);
+        if (digit != _lastCountdownDigit)
+        {
+            _lastCountdownDigit = digit;
+            if (hudUI != null)
+            {
+                Color c = digit == 3 ? countdown3Color : (digit == 2 ? countdown2Color : countdown1Color);
+                hudUI.SetAlertMessage(digit.ToString(), c);
+            }
+            ForceImmediateSerialSync();
+        }
+    }
+
+    private void ClearAllFieldObjects()
+    {
+        for (int i = _activeBoulders.Count - 1; i >= 0; i--)
+        {
+            if (_activeBoulders[i] != null)
+            {
+                _activeBoulders[i].StopRollingAudio();
+                Destroy(_activeBoulders[i].gameObject);
+            }
+        }
+        _activeBoulders.Clear();
+
+        WindZoneController[] winds = FindObjectsByType<WindZoneController>(FindObjectsSortMode.None);
+        for (int i = 0; i < winds.Length; i++)
+        {
+            if (winds[i] != null)
+            {
+                winds[i].StopWindAudio();
+                Destroy(winds[i].gameObject);
+            }
+        }
+    }
+
+    private void StopAllFieldAudio()
+    {
+        for (int i = 0; i < _activeBoulders.Count; i++)
+        {
+            if (_activeBoulders[i] != null)
+            {
+                _activeBoulders[i].StopRollingAudio();
+            }
+        }
+
+        WindZoneController[] winds = FindObjectsByType<WindZoneController>(FindObjectsSortMode.None);
+        for (int i = 0; i < winds.Length; i++)
+        {
+            if (winds[i] != null)
+            {
+                winds[i].StopWindAudio();
+            }
+        }
+    }
+
+    private void ForceImmediateSerialSync()
+    {
+        _sendTimer = 1f / Mathf.Max(1f, sendRateHz);
+        _lastSentPacket = string.Empty;
+    }
+
     private void Update()
     {
         while (_lineQueue.TryDequeue(out string line))
@@ -122,70 +393,138 @@ public class LegacyArduinoBridge : MonoBehaviour
             ParseArduinoLine(line);
         }
 
-        if (gameState == 1)
+        switch (_phase)
         {
-            if (currentMana < maxMana)
-            {
-                currentMana = Mathf.Min(maxMana, currentMana + manaRegenPerSec * Time.deltaTime);
-            }
-
-            if (hudUI != null && hudUI.isTimerRunning && hudUI.remainingTime <= 0f)
-            {
-                EndGame("時間到！玩家 1 生存勝利！", Color.green);
-            }
-            else if (_isPrepping)
-            {
-                if (updateWarningDirectionDuringPrep && _warningInstance != null)
+            case MatchPhase.Waiting:
+                if (_startMatchAction != null && _startMatchAction.WasPressedThisFrame())
                 {
-                    Vector3 liveDir = GetCurrentJoystickWorldDirection();
-                    RefreshWarningVisual(liveDir);
+                    StartCountdown();
                 }
+                break;
 
-                if (_pendingMode == 0)
+            case MatchPhase.Countdown:
+                _countdownTimer -= Time.deltaTime;
+                if (_countdownTimer <= 0f)
                 {
-                    if (_droppingBoulder == null)
-                    {
-                        ClearPrepState();
-                    }
+                    BeginMatch();
                 }
                 else
                 {
-                    _prepTimer -= Time.deltaTime;
-                    if (_prepTimer <= 0f)
-                    {
-                        ClearPrepState();
-                        ExecuteWindFire();
-                    }
+                    UpdateCountdownVisual();
                 }
-            }
+                break;
+
+            case MatchPhase.Playing:
+                UpdatePlayingPhase();
+                break;
+
+            case MatchPhase.GameOver:
+                if (_restartLockTimer > 0f)
+                {
+                    _restartLockTimer -= Time.deltaTime;
+                }
+                else if (_startMatchAction != null && _startMatchAction.WasPressedThisFrame())
+                {
+                    StartCountdown();
+                }
+                break;
         }
 
         SendGameStateToArduino();
     }
 
-    private void HandlePlayerEliminated(string reason)
+    private void UpdatePlayingPhase()
     {
-        EndGame(reason, Color.red);
+        if (currentMana < maxMana)
+        {
+            currentMana = Mathf.Min(maxMana, currentMana + manaRegenPerSec * Time.deltaTime);
+        }
+
+        if (_goBannerTimer > 0f)
+        {
+            _goBannerTimer -= Time.deltaTime;
+            if (_goBannerTimer <= 0f && hudUI != null)
+            {
+                hudUI.SetLayoutMode(VRStatusUIController.HudLayoutMode.InGame);
+                if (!(_isPrepping && _pendingMode == 1))
+                {
+                    hudUI.ClearAlertMessage();
+                }
+            }
+        }
+
+        if (hudUI != null && hudUI.isTimerRunning && hudUI.remainingTime <= 0f)
+        {
+            EndGame(player2Won: false, "YOU WIN!\nPRESS A TO RESTART", winColor);
+            return;
+        }
+
+        if (_isPrepping)
+        {
+            if (updateWarningDirectionDuringPrep && _warningInstance != null)
+            {
+                Vector3 liveDir = GetCurrentJoystickWorldDirection();
+                RefreshWarningVisual(liveDir);
+            }
+
+            if (_pendingMode == 0)
+            {
+                if (_droppingBoulder == null)
+                {
+                    ClearPrepState();
+                }
+            }
+            else
+            {
+                _prepTimer -= Time.deltaTime;
+                if (_prepTimer <= 0f)
+                {
+                    ClearPrepState();
+                    ExecuteWindFire();
+                }
+            }
+        }
     }
 
-    private void EndGame(string message, Color color)
+    private void HandlePlayerEliminated(string reason)
     {
-        if (gameState == 2) return;
+        if (_phase != MatchPhase.Playing) return;
+        EndGame(player2Won: true, $"{reason} YOU LOSE!\nPRESS A TO RESTART", loseColor);
+    }
 
+    private void EndGame(bool player2Won, string message, Color color)
+    {
+        if (_phase == MatchPhase.GameOver) return;
+
+        _phase = MatchPhase.GameOver;
+        _player2Won = player2Won;
+        _restartLockTimer = restartLockSeconds;
         gameState = 2;
         ClearPrepState();
+        StopAllFieldAudio();
+
+        if (player != null)
+        {
+            player.IsGameplayRunning = false;
+        }
 
         if (hudUI != null)
         {
             hudUI.isTimerRunning = false;
+            hudUI.SetLayoutMode(VRStatusUIController.HudLayoutMode.GameOverCenter);
             hudUI.SetAlertMessage(message, color);
         }
 
-        Debug.Log($"[Game] 遊戲結束: {message}");
+        audioManager?.PlayGameOverResult(player1Won: !player2Won);
+
+        ForceImmediateSerialSync();
+        Debug.Log($"[Game] Game Over (Player2Won={player2Won}): {message}");
     }
 
     private void ClearPrepState()
     {
+        bool wasWindPrep = _isPrepping && _pendingMode == 1;
+
         if (_droppingBoulder != null)
         {
             _droppingBoulder.OnLanded -= HandleDroppingBoulderLanded;
@@ -200,7 +539,7 @@ public class LegacyArduinoBridge : MonoBehaviour
             _warningInstance = null;
         }
 
-        if (hudUI != null && gameState == 1)
+        if (wasWindPrep && hudUI != null && _phase == MatchPhase.Playing && _goBannerTimer <= 0f)
         {
             hudUI.ClearAlertMessage();
         }
@@ -238,7 +577,6 @@ public class LegacyArduinoBridge : MonoBehaviour
             }
         }
 
-        // 相容舊版中文除錯輸出
         int keyIdx = line.IndexOf(">>> 按下按鍵:", StringComparison.Ordinal);
         if (keyIdx >= 0)
         {
@@ -304,12 +642,12 @@ public class LegacyArduinoBridge : MonoBehaviour
 
     private void StartPrep(int mode, int zoneIndex)
     {
-        if (gameState != 1 || _isPrepping) return;
+        if (_phase != MatchPhase.Playing || _isPrepping) return;
 
         float manaCost = mode == 0 ? boulderManaCost : windManaCost;
         if (currentMana < manaCost)
         {
-            Debug.Log($"[Mana] 魔力不足！目前 {currentMana:F1}，需要 {manaCost:F0}");
+            Debug.Log($"[Mana] Not enough mana: {currentMana:F1}/{manaCost:F0}");
             return;
         }
 
@@ -351,9 +689,11 @@ public class LegacyArduinoBridge : MonoBehaviour
             }
         }
 
-        if (hudUI != null)
+        if (mode == 1 && hudUI != null)
         {
-            hudUI.SetAlertMessage(mode == 0 ? "警告！滾石落下中！" : "警告！風場蓄力中！", Color.yellow);
+            _goBannerTimer = 0f;
+            hudUI.SetLayoutMode(VRStatusUIController.HudLayoutMode.InGame);
+            hudUI.SetAlertMessage("WARNING: STRONG WIND!", windWarningColor);
         }
     }
 
@@ -434,7 +774,6 @@ public class LegacyArduinoBridge : MonoBehaviour
         int manaInt = Mathf.Clamp(Mathf.RoundToInt(currentMana), 0, 100);
         string msg = $"<F,{frameHex},{manaInt},{gameState}>\n";
 
-        // 畫面與魔力皆無變動時，改為每 0.5 秒送一次心跳，大幅降低序列埠干擾
         if (msg == _lastSentPacket && _heartbeatTimer < HeartbeatInterval) return;
 
         _lastSentPacket = msg;
@@ -446,7 +785,7 @@ public class LegacyArduinoBridge : MonoBehaviour
         }
         catch (Exception e)
         {
-            Debug.LogWarning($"[Serial] 寫入失敗: {e.Message}");
+            Debug.LogWarning($"[Serial] Write failed: {e.Message}");
         }
     }
 
@@ -454,56 +793,75 @@ public class LegacyArduinoBridge : MonoBehaviour
     {
         Array.Clear(_gridCells, 0, 64);
 
-        // 清理已銷毀的滾石
-        for (int i = _activeBoulders.Count - 1; i >= 0; i--)
+        if (_phase == MatchPhase.Countdown)
         {
-            if (_activeBoulders[i] == null)
+            int digit = Mathf.Clamp(Mathf.CeilToInt(_countdownTimer), 1, 3);
+            if (digit == 3) DrawPattern(Pattern3, colorCode: 2);
+            else if (digit == 2) DrawPattern(Pattern2, colorCode: 1);
+            else DrawPattern(Pattern1, colorCode: 3);
+        }
+        else if (_phase == MatchPhase.GameOver)
+        {
+            if (_player2Won)
             {
-                _activeBoulders.RemoveAt(i);
+                DrawPattern(PatternSmile, colorCode: 3);
+            }
+            else
+            {
+                DrawPattern(PatternSad, colorCode: 2);
+            }
+        }
+        else
+        {
+            for (int i = _activeBoulders.Count - 1; i >= 0; i--)
+            {
+                if (_activeBoulders[i] == null)
+                {
+                    _activeBoulders.RemoveAt(i);
+                }
+            }
+
+            if (_phase == MatchPhase.Playing)
+            {
+                for (int i = 0; i < _activeBoulders.Count; i++)
+                {
+                    BoulderController bc = _activeBoulders[i];
+                    if (bc.CurrentState == BoulderController.BoulderState.FallingOffEdge) continue;
+
+                    Vector3 origin = bc.transform.position;
+                    if (!IsInsideArena(origin)) continue;
+
+                    Vector3 dir = (bc == _droppingBoulder && updateWarningDirectionDuringPrep)
+                        ? GetCurrentJoystickWorldDirection()
+                        : bc.MoveDirection;
+
+                    MarkWarningRay(origin, dir);
+                }
+
+                for (int i = 0; i < _activeBoulders.Count; i++)
+                {
+                    BoulderController bc = _activeBoulders[i];
+                    if (bc.CurrentState == BoulderController.BoulderState.FallingOffEdge) continue;
+
+                    Vector3 bp = bc.transform.position;
+                    if (!IsInsideArena(bp)) continue;
+
+                    Vector2Int bg = gridMapper.WorldToGrid(bp);
+                    _gridCells[bg.y * 8 + bg.x] = 2;
+                }
+            }
+
+            if (player != null && !player.IsEliminated)
+            {
+                Vector3 pp = GetPlayerWorldPosition();
+                if (IsInsideArena(pp))
+                {
+                    Vector2Int pg = gridMapper.WorldToGrid(pp);
+                    _gridCells[pg.y * 8 + pg.x] = 3;
+                }
             }
         }
 
-        // 圖層 1（橘色 = 1）：所有場上滾石前方的預警軌跡（含空中瞄準與滾動中剩餘路徑）
-        for (int i = 0; i < _activeBoulders.Count; i++)
-        {
-            BoulderController bc = _activeBoulders[i];
-            if (bc.CurrentState == BoulderController.BoulderState.FallingOffEdge) continue;
-
-            Vector3 origin = bc.transform.position;
-            if (!IsInsideArena(origin)) continue;
-
-            Vector3 dir = (bc == _droppingBoulder && updateWarningDirectionDuringPrep)
-                ? GetCurrentJoystickWorldDirection()
-                : bc.MoveDirection;
-
-            MarkWarningRay(origin, dir);
-        }
-
-        // 圖層 2（紅色 = 2）：所有場上滾石目前所在格子
-        for (int i = 0; i < _activeBoulders.Count; i++)
-        {
-            BoulderController bc = _activeBoulders[i];
-            if (bc.CurrentState == BoulderController.BoulderState.FallingOffEdge) continue;
-
-            Vector3 bp = bc.transform.position;
-            if (!IsInsideArena(bp)) continue;
-
-            Vector2Int bg = gridMapper.WorldToGrid(bp);
-            _gridCells[bg.y * 8 + bg.x] = 2;
-        }
-
-        // 圖層 3（綠色 = 3）：玩家位置（最上層，永遠清楚可見）
-        if (player != null && !player.IsEliminated)
-        {
-            Vector3 pp = GetPlayerWorldPosition();
-            if (IsInsideArena(pp))
-            {
-                Vector2Int pg = gridMapper.WorldToGrid(pp);
-                _gridCells[pg.y * 8 + pg.x] = 3;
-            }
-        }
-
-        // 每 2 格（各 2-bit）打包成 1 個 Hex 字元，共 32 字元
         for (int i = 0; i < 32; i++)
         {
             int nibble = ((_gridCells[i * 2] & 0x03) << 2) | (_gridCells[i * 2 + 1] & 0x03);
@@ -511,6 +869,21 @@ public class LegacyArduinoBridge : MonoBehaviour
         }
 
         return new string(_hexBuffer);
+    }
+
+    private void DrawPattern(string[] pattern, byte colorCode)
+    {
+        for (int y = 0; y < 8 && y < pattern.Length; y++)
+        {
+            string row = pattern[y];
+            for (int x = 0; x < 8 && x < row.Length; x++)
+            {
+                if (row[x] == 'X')
+                {
+                    _gridCells[y * 8 + x] = colorCode;
+                }
+            }
+        }
     }
 
     private void MarkWarningRay(Vector3 origin, Vector3 direction)
@@ -531,7 +904,7 @@ public class LegacyArduinoBridge : MonoBehaviour
             int idx = g.y * 8 + g.x;
             if (_gridCells[idx] == 0)
             {
-                _gridCells[idx] = 1; // 橘色預警
+                _gridCells[idx] = 1;
             }
         }
     }
@@ -567,6 +940,8 @@ public class LegacyArduinoBridge : MonoBehaviour
         {
             _droppingBoulder.OnLanded -= HandleDroppingBoulderLanded;
         }
+
+        _startMatchAction?.Dispose();
 
         _isRunning = false;
         if (_readThread != null && _readThread.IsAlive) _readThread.Join(200);
