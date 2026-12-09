@@ -5,10 +5,11 @@ public class VRCornerHudFollower : MonoBehaviour
     [Header("追蹤目標")]
     public Transform targetCamera;
 
-    [Header("左下角相對位置（公尺）")]
-    public float followDistance = 1.2f;
-    public float leftOffset = -0.35f;
-    public float downOffset = -0.22f;
+    [Header("跟隨設定（公尺）")]
+    public bool centerInFrontOfCamera = true; // 打勾後以視野正前方為中心，由 VRStatusUIController 負責各階段排版
+    public float followDistance = 1.4f;
+    public float leftOffset = 0f;
+    public float downOffset = 0f;
     public float smoothSpeed = 10f;
 
     private void Awake()
@@ -21,7 +22,11 @@ public class VRCornerHudFollower : MonoBehaviour
 
     private void LateUpdate()
     {
-        if (targetCamera == null) return;
+        if (targetCamera == null)
+        {
+            if (Camera.main != null) targetCamera = Camera.main.transform;
+            else return;
+        }
 
         Vector3 flatForward = targetCamera.forward;
         flatForward.y = 0f;
@@ -33,11 +38,14 @@ public class VRCornerHudFollower : MonoBehaviour
 
         Vector3 flatRight = Vector3.Cross(Vector3.up, flatForward).normalized;
 
+        float xOff = centerInFrontOfCamera ? 0f : leftOffset;
+        float yOff = centerInFrontOfCamera ? 0f : downOffset;
+
         Vector3 desiredPos =
             targetCamera.position +
             flatForward * followDistance +
-            flatRight * leftOffset +
-            Vector3.up * downOffset;
+            flatRight * xOff +
+            Vector3.up * yOff;
 
         transform.position = Vector3.Lerp(transform.position, desiredPos, smoothSpeed * Time.deltaTime);
 
