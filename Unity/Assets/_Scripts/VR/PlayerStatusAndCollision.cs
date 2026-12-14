@@ -10,24 +10,30 @@ public class PlayerStatusAndCollision : MonoBehaviour
     public float maxStamina = 100f;
     public float currentStamina = 100f;
     public float staminaRegenPerSec = 20f;
+    public float staminaRegenDelay = 0.4f;
 
     [Header("重力與場外掉落出局")]
     public float gravity = 15f;
-    public float fallOutY = -5f; // 掉到此高度即出局並停止墜落（減少 VR 暈眩）
+    public float fallOutY = -5f;
+    public float waitingSafeHalfSize = 7.5f;
 
     [Header("滾石與風場參數")]
     public float rockDamage = 25f;
     public float rockKnockbackSpeed = 6f;
     public float hitInvincibleSeconds = 0.6f;
 
+    public bool IsGameplayRunning { get; set; }
     public bool IsEliminated { get; private set; }
+    public bool IsStaminaRegenPaused { get; set; }
     public event Action<string> OnPlayerEliminated;
 
     private CharacterController _cc;
     private Vector3 _windVelocity;
     private Vector3 _knockbackVelocity;
+    private Vector3 _dashVelocity;
     private float _verticalVelocity;
     private float _invincibleTimer;
+    private float _staminaRegenDelayTimer;
 
     private void Awake()
     {
@@ -45,12 +51,15 @@ public class PlayerStatusAndCollision : MonoBehaviour
             _invincibleTimer -= Time.deltaTime;
         }
 
-        if (currentStamina < maxStamina)
+        if (_staminaRegenDelayTimer > 0f)
+        {
+            _staminaRegenDelayTimer -= Time.deltaTime;
+        }
+        else if (!IsStaminaRegenPaused && currentStamina < maxStamina)
         {
             currentStamina = Mathf.Min(maxStamina, currentStamina + staminaRegenPerSec * Time.deltaTime);
         }
 
-        // 重力與貼地偵測：離開地板 Collider 後自動下墜
         if (_cc.isGrounded && _verticalVelocity < 0f)
         {
             _verticalVelocity = -2f;
@@ -60,31 +69,74 @@ public class PlayerStatusAndCollision : MonoBehaviour
             _verticalVelocity -= gravity * Time.deltaTime;
         }
 
-        // 合併風場推力、滾石擊退與重力，單次 Move 確保碰撞穩定
-        Vector3 horizontalVel = _windVelocity + _knockbackVelocity;
+        Vector3 horizontalVel = IsGameplayRunning
+            ? (_windVelocity + _knockbackVelocity + _dashVelocity)
+            : Vector3.zero;
+
         Vector3 totalMotion = new Vector3(horizontalVel.x, _verticalVelocity, horizontalVel.z);
         _cc.Move(totalMotion * Time.deltaTime);
 
+        _dashVelocity = Vector3.zero;
         _windVelocity = Vector3.Lerp(_windVelocity, Vector3.zero, 10f * Time.deltaTime);
         _knockbackVelocity = Vector3.Lerp(_knockbackVelocity, Vector3.zero, 6f * Time.deltaTime);
 
-        // 判定掉落出局
+        if (!IsGameplayRunning)
+        {
+            ClampInsideSafeArea();
+            return;
+        }
+
         if (transform.position.y <= fallOutY)
         {
-            Eliminate("掉落場外！玩家 1 出局！");
+            Eliminate("FELL OUT!");
         }
+    }
+
+    private void ClampInsideSafeArea()
+    {
+        Vector3 pos = transform.position;
+        float cx = Mathf.Clamp(pos.x, -waitingSafeHalfSize, waitingSafeHalfSize);
+        float cz = Mathf.Clamp(pos.z, -waitingSafeHalfSize, waitingSafeHalfSize);
+        if (!Mathf.Approximately(cx, pos.x) || !Mathf.Approximately(cz, pos.z))
+        {
+            _cc.Move(new Vector3(cx - pos.x, 0f, cz - pos.z));
+        }
+    }
+
+    public void ResetPlayer(Vector3 spawnPosition)
+    {
+        IsEliminated = false;
+        IsStaminaRegenPaused = false;
+        currentHealth = maxHealth;
+        currentStamina = maxStamina;
+        _windVelocity = Vector3.zero;
+        _knockbackVelocity = Vector3.zero;
+        _dashVelocity = Vector3.zero;
+        _verticalVelocity = 0f;
+        _invincibleTimer = 0f;
+        _staminaRegenDelayTimer = 0f;
+
+        _cc.enabled = false;
+        transform.position = spawnPosition;
+        _cc.enabled = true;
+    }
+
+    public void ApplyDashVelocity(Vector3 velocity)
+    {
+        if (!IsGameplayRunning || IsEliminated) return;
+        _dashVelocity = new Vector3(velocity.x, 0f, velocity.z);
     }
 
     public void ApplyWindForce(Vector3 windDirection, float forceSpeed)
     {
-        if (IsEliminated) return;
+        if (!IsGameplayRunning || IsEliminated) return;
         Vector3 dir = new Vector3(windDirection.x, 0f, windDirection.z).normalized;
         _windVelocity = dir * forceSpeed;
     }
 
     public void TakeRockHit(Vector3 hitDirection)
     {
-        if (IsEliminated || _invincibleTimer > 0f) return;
+        if (!IsGameplayRunning || IsEliminated || _invincibleTimer > 0f) return;
 
         _invincibleTimer = hitInvincibleSeconds;
         currentHealth = Mathf.Max(0f, currentHealth - rockDamage);
@@ -93,14 +145,15 @@ public class PlayerStatusAndCollision : MonoBehaviour
 
         if (currentHealth <= 0f)
         {
-            Eliminate("生命值歸零！玩家 1 出局！");
+            Eliminate("OUT OF HP!");
         }
     }
 
     public bool TryConsumeStamina(float amount)
     {
-        if (IsEliminated || currentStamina < amount) return false;
-        currentStamina -= amount;
+        if (!IsGameplayRunning || IsEliminated || currentStamina < amount) return false;
+        currentStamina = Mathf.Max(0f, currentStamina - amount);
+        _staminaRegenDelayTimer = staminaRegenDelay;
         return true;
     }
 
@@ -109,8 +162,10 @@ public class PlayerStatusAndCollision : MonoBehaviour
         if (IsEliminated) return;
 
         IsEliminated = true;
+        IsStaminaRegenPaused = true;
         _windVelocity = Vector3.zero;
         _knockbackVelocity = Vector3.zero;
+        _dashVelocity = Vector3.zero;
         _verticalVelocity = 0f;
 
         Debug.Log($"[Player] {reason}");

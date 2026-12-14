@@ -17,25 +17,31 @@ public class BoulderController : MonoBehaviour
     public float lifeTime = 12f;
 
     [Header("空中落下與場外墜落")]
-    public float groundY = 1.275f;    // 滾石半徑（貼地時的中心高度）
-    public float dropGravity = 20f;   // 剛生成從空中落下的重力
+    public float groundY = 1.275f;
+    public float dropGravity = 20f;
     public Vector3 arenaCenter = Vector3.zero;
-    public float arenaHalfSize = 8f;  // 對應 16x16 地板邊緣 (+-8)
-    public float fallGravity = 18f;   // 滾出場外後的重力加速度
-    public float despawnY = -12f;     // 低於此高度即消失
+    public float arenaHalfSize = 8f;
+    public float fallGravity = 18f;
+    public float despawnY = -12f;
+
+    [Header("音效時機微調")]
+    public float landAudioLeadTime = 0.1f; // 落地前提前幾秒播放砸地聲
 
     [Header("滾動預警條")]
-    public bool showProjectionWhileRolling = false; // 滾動時是否保留球底紅圈
+    public bool showProjectionWhileRolling = false;
 
     public BoulderState CurrentState { get; private set; } = BoulderState.Rolling;
     public bool IsFalling => CurrentState == BoulderState.FallingOffEdge;
+    public Vector3 MoveDirection => _moveDirection;
 
-    /// <summary>當滾石從空中首次落地時觸發</summary>
     public event Action<BoulderController> OnLanded;
 
     private Vector3 _moveDirection = Vector3.back;
     private Rigidbody _rb;
+    private AudioSource _impactAudioSource; // 專用：砸地音效
+    private AudioSource _rollAudioSource;   // 專用：持續滾動音效
     private float _verticalVelocity;
+    private bool _hasPlayedLandAudio;
     private bool _hasHit;
 
     private GameObject _attachedWarningObj;
@@ -47,6 +53,20 @@ public class BoulderController : MonoBehaviour
         _rb.useGravity = false;
         _rb.isKinematic = true;
         _rb.constraints = RigidbodyConstraints.None;
+
+        _impactAudioSource = ConfigureSpatialAudioSource(gameObject.AddComponent<AudioSource>(), loop: false);
+        _rollAudioSource = ConfigureSpatialAudioSource(gameObject.AddComponent<AudioSource>(), loop: true);
+    }
+
+    private AudioSource ConfigureSpatialAudioSource(AudioSource src, bool loop)
+    {
+        src.playOnAwake = false;
+        src.loop = loop;
+        src.spatialBlend = 0.75f; // 保留 VR 3D 方向感，同時遠處也聽得清楚
+        src.minDistance = 4f;
+        src.maxDistance = 30f;
+        src.rolloffMode = AudioRolloffMode.Linear;
+        return src;
     }
 
     private void Start()
@@ -54,7 +74,6 @@ public class BoulderController : MonoBehaviour
         Destroy(gameObject, lifeTime);
     }
 
-    /// <summary>從空中開始垂直落下，落地時會觸發 OnLanded</summary>
     public void BeginDrop(float targetGroundY, float gravity, Vector3 fallbackDirection, float speed)
     {
         groundY = targetGroundY;
@@ -65,10 +84,11 @@ public class BoulderController : MonoBehaviour
         _moveDirection = flatDir.sqrMagnitude > 0.001f ? flatDir.normalized : Vector3.back;
 
         _verticalVelocity = 0f;
+        _hasPlayedLandAudio = false;
         CurrentState = BoulderState.Dropping;
+        StopRollingAudio();
     }
 
-    /// <summary>開始沿指定方向水平滾動</summary>
     public void StartRolling(Vector3 direction, float speed)
     {
         Vector3 flatDir = new Vector3(direction.x, 0f, direction.z);
@@ -77,21 +97,71 @@ public class BoulderController : MonoBehaviour
         _verticalVelocity = 0f;
         CurrentState = BoulderState.Rolling;
         UpdateAttachedWarning();
+        StartRollingAudio();
     }
 
-    // 保留舊呼叫介面相容性
     public void Initialize(Vector3 direction, float speed)
     {
         StartRolling(direction, speed);
     }
 
-    /// <summary>接手預警條，讓滾石邊滾邊收起後方路徑</summary>
     public void AttachWarningIndicator(GameObject warningObj)
     {
         DestroyAttachedWarning();
         _attachedWarningObj = warningObj;
         _attachedWarningVisual = warningObj != null ? warningObj.GetComponent<WarningIndicatorVisual>() : null;
         UpdateAttachedWarning();
+    }
+
+    public void StopRollingAudio()
+    {
+        if (_rollAudioSource != null && _rollAudioSource.isPlaying)
+        {
+            _rollAudioSource.Stop();
+        }
+    }
+
+    private void PlayLandAudio()
+    {
+        if (_hasPlayedLandAudio) return;
+        _hasPlayedLandAudio = true;
+
+        GameAudioManager audioMgr = GameAudioManager.Instance;
+        if (audioMgr != null && audioMgr.boulderLandClip != null && _impactAudioSource != null)
+        {
+            _impactAudioSource.PlayOneShot(audioMgr.boulderLandClip, audioMgr.sfxVolume);
+        }
+    }
+
+    private void StartRollingAudio()
+    {
+        GameAudioManager audioMgr = GameAudioManager.Instance;
+        if (audioMgr != null && audioMgr.boulderRollLoopClip != null && _rollAudioSource != null)
+        {
+            _rollAudioSource.clip = audioMgr.boulderRollLoopClip;
+            _rollAudioSource.volume = audioMgr.sfxVolume;
+            _rollAudioSource.loop = true;
+            if (!_rollAudioSource.isPlaying)
+            {
+                _rollAudioSource.Play();
+            }
+        }
+    }
+
+    private float EstimateTimeToLand(float currentY)
+    {
+        float heightLeft = currentY - groundY;
+        if (heightLeft <= 0f) return 0f;
+
+        float downSpeed = Mathf.Max(0f, -_verticalVelocity);
+        if (dropGravity <= 0.001f)
+        {
+            return downSpeed > 0.001f ? heightLeft / downSpeed : float.PositiveInfinity;
+        }
+
+        // 解 0.5*g*t^2 + v*t - h = 0 得到精準剩餘落地時間
+        float disc = downSpeed * downSpeed + 2f * dropGravity * heightLeft;
+        return (-downSpeed + Mathf.Sqrt(disc)) / dropGravity;
     }
 
     private void FixedUpdate()
@@ -101,6 +171,12 @@ public class BoulderController : MonoBehaviour
             _verticalVelocity -= dropGravity * Time.fixedDeltaTime;
             Vector3 nextPos = _rb.position + Vector3.up * (_verticalVelocity * Time.fixedDeltaTime);
 
+            // 距離落地剩餘時間 <= landAudioLeadTime（預設 0.1 秒）時提前播放砸地音效
+            if (!_hasPlayedLandAudio && EstimateTimeToLand(nextPos.y) <= landAudioLeadTime)
+            {
+                PlayLandAudio();
+            }
+
             if (nextPos.y <= groundY)
             {
                 nextPos.y = groundY;
@@ -108,6 +184,8 @@ public class BoulderController : MonoBehaviour
                 _rb.MovePosition(nextPos);
 
                 CurrentState = BoulderState.Rolling;
+                PlayLandAudio();     // 保底（若尚未提前觸發）
+                StartRollingAudio(); // 獨立 AudioSource 開始播放滾動聲
                 OnLanded?.Invoke(this);
             }
             else
@@ -117,7 +195,6 @@ public class BoulderController : MonoBehaviour
             return;
         }
 
-        // === Rolling 或 FallingOffEdge 階段 ===
         Vector3 delta = _moveDirection * (moveSpeed * Time.fixedDeltaTime);
 
         if (CurrentState == BoulderState.Rolling)
@@ -128,6 +205,7 @@ public class BoulderController : MonoBehaviour
             {
                 CurrentState = BoulderState.FallingOffEdge;
                 DestroyAttachedWarning();
+                StopRollingAudio();
             }
         }
 
@@ -211,6 +289,7 @@ public class BoulderController : MonoBehaviour
                 hitDir = away.sqrMagnitude > 0.001f ? away.normalized : _moveDirection;
             }
 
+            GameAudioManager.Instance?.PlayPlayerHit();
             player.TakeRockHit(hitDir);
             Destroy(gameObject);
         }
@@ -218,6 +297,7 @@ public class BoulderController : MonoBehaviour
 
     private void OnDestroy()
     {
+        StopRollingAudio();
         DestroyAttachedWarning();
     }
 }
