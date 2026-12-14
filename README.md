@@ -209,11 +209,12 @@ MVER_project/
 │   └── 53240a2a-70ab-4c22-be75-ab81ce9b0cda.jpg
 ├── arduino/                               # Arduino 韌體與 PC UDP 轉發程式
 │   ├── KCv3.ino                           # 最終整合版 Arduino UNO 韌體
-│   ├── KCv2.ino                           # 前版整合測試韌體
 │   ├── arduino_udp_bridge.py              # PC 端 Serial (COM3) ⇄ Wi-Fi UDP 轉發程式
-│   ├── Start_Bridge.bat                   # Windows 一鍵啟動轉發腳本
-│   ├── keypad/keypad.ino                  # 4x4 鍵盤獨立測試程式
-│   └── LED_test/LED_test.ino              # 8x8 LED 獨立測試程式
+│   ├── Start_Bridge.bat                   # Windows 跨電腦一鍵啟動轉發腳本
+│   └── test/                              # 開發期模組測試與前版韌體
+│       ├── KCv2.ino                       # 前版整合測試韌體
+│       ├── keypad/keypad.ino              # 4x4 鍵盤獨立測試程式
+│       └── LED_test/LED_test.ino          # 8x8 LED 獨立測試程式
 └── Unity/                                 # Unity 6 (URP + OpenXR + XRI 3.3.2) 專案
     ├── Assets/
     │   ├── Scenes/SampleScene.unity       # 主遊戲場景
